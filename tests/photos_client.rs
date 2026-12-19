@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use gphotos_mcp_rust::{auth::AccessTokenProvider, photos::GooglePhotosClient};
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
-    matchers::{header, method, path, query_param},
+    matchers::{body_partial_json, header, method, path, query_param},
 };
 
 struct StaticTokenProvider;
@@ -42,6 +42,36 @@ async fn list_albums_uses_bearer_auth_and_pagination() {
         .expect("list albums");
     assert_eq!(out["albums"][0]["id"], "a1");
     assert_eq!(out["nextPageToken"], "next");
+}
+
+#[tokio::test]
+async fn search_photos_maps_query_to_content_category_filter() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/mediaItems:search"))
+        .and(header("authorization", "Bearer token-123"))
+        .and(body_partial_json(serde_json::json!({
+            "filters": { "contentFilter": { "includedContentCategories": ["TRAVEL"] } }
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(r#"{"mediaItems":[{"id":"m1"}]}"#, "application/json"),
+        )
+        .mount(&server)
+        .await;
+
+    let client = GooglePhotosClient::with_base_url(server.uri(), Arc::new(StaticTokenProvider));
+    let out = client
+        .search_photos("travel", Some(10), None)
+        .await
+        .expect("search photos");
+    assert_eq!(out.media_items[0]["id"], "m1");
+
+    let err = client
+        .search_photos("conference", Some(10), None)
+        .await
+        .expect_err("free text must be rejected before hitting the API");
+    assert!(err.to_string().contains("invalid input"));
 }
 
 #[tokio::test]

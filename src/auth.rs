@@ -206,10 +206,15 @@ impl OAuthManager {
                 ("grant_type", "refresh_token"),
             ])
             .send()
-            .await?
-            .error_for_status()?
-            .json::<TokenResponse>()
             .await?;
+        // Surface Google's error body (e.g. invalid_grant when a Testing-mode
+        // refresh token has expired) instead of a bare status code.
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            anyhow::bail!("token refresh failed ({status}): {body}");
+        }
+        let resp = resp.json::<TokenResponse>().await?;
 
         let now = now_epoch();
         let current = self.load_tokens().await?;

@@ -8,6 +8,36 @@ use url::Url;
 use crate::auth::AccessTokenProvider;
 use crate::config::Config;
 
+/// Content categories accepted by the Library API `contentFilter`.
+const CONTENT_CATEGORIES: &[&str] = &[
+    "ANIMALS",
+    "ARTS",
+    "BIRTHDAYS",
+    "CITYSCAPES",
+    "CRAFTS",
+    "DOCUMENTS",
+    "FASHION",
+    "FLOWERS",
+    "FOOD",
+    "GARDENS",
+    "HOLIDAYS",
+    "HOUSES",
+    "LANDMARKS",
+    "LANDSCAPES",
+    "NIGHT",
+    "PEOPLE",
+    "PERFORMANCES",
+    "PETS",
+    "RECEIPTS",
+    "SCREENSHOTS",
+    "SELFIES",
+    "SPORT",
+    "TRAVEL",
+    "UTILITY",
+    "WEDDINGS",
+    "WHITEBOARDS",
+];
+
 #[derive(thiserror::Error, Debug)]
 pub enum GooglePhotosError {
     #[error("authentication required")]
@@ -82,7 +112,7 @@ impl GooglePhotosClient {
             .token_provider
             .get_access_token()
             .await
-            .map_err(|_| GooglePhotosError::NotAuthenticated)?;
+            .map_err(token_unavailable)?;
         let resp = self.http.get(url).bearer_auth(token).send().await?;
         map_response(resp).await
     }
@@ -92,7 +122,7 @@ impl GooglePhotosClient {
             .token_provider
             .get_access_token()
             .await
-            .map_err(|_| GooglePhotosError::NotAuthenticated)?;
+            .map_err(token_unavailable)?;
         let url = format!("{}{}", self.base_url, path);
         let resp = self
             .http
@@ -114,7 +144,7 @@ impl GooglePhotosClient {
             .token_provider
             .get_access_token()
             .await
-            .map_err(|_| GooglePhotosError::NotAuthenticated)?;
+            .map_err(token_unavailable)?;
         let resp = self.http.get(url).bearer_auth(token).send().await?;
         map_response(resp).await
     }
@@ -128,7 +158,7 @@ impl GooglePhotosClient {
             .token_provider
             .get_access_token()
             .await
-            .map_err(|_| GooglePhotosError::NotAuthenticated)?;
+            .map_err(token_unavailable)?;
         let url = format!("{}{}", self.picker_base_url, path);
         let resp = self
             .http
@@ -175,20 +205,23 @@ impl GooglePhotosClient {
         page_size: Option<u32>,
         page_token: Option<&str>,
     ) -> Result<SearchResponse, GooglePhotosError> {
+        // mediaItems:search has no free-text query. The only filters the API
+        // accepts are the FAVORITES feature or a fixed set of content
+        // categories, so map the query onto those or reject it clearly.
+        let category = query.trim().to_ascii_uppercase().replace([' ', '-'], "_");
+        let filters = if category == "FAVORITES" || category == "FAVOURITES" {
+            json!({ "featureFilter": { "includedFeatures": ["FAVORITES"] } })
+        } else if CONTENT_CATEGORIES.contains(&category.as_str()) {
+            json!({ "contentFilter": { "includedContentCategories": [category] } })
+        } else {
+            return Err(GooglePhotosError::InvalidInput(format!(
+                "query must be FAVORITES or one of the content categories: {}",
+                CONTENT_CATEGORIES.join(", ")
+            )));
+        };
         let mut body = json!({
             "pageSize": page_size.unwrap_or(25),
-            "filters": {
-                "contentFilter": {
-                    "includedContentCategories": ["NONE"]
-                }
-            },
-            "language": "en-US",
-        });
-        body["pageSize"] = json!(page_size.unwrap_or(25));
-        body["filters"] = json!({
-            "featureFilter": {
-                "includedFeatures": [query]
-            }
+            "filters": filters,
         });
         if let Some(token) = page_token {
             body["pageToken"] = json!(token);
@@ -307,6 +340,13 @@ fn build_picker_items_path(
         url.query_pairs_mut().append_pair("pageToken", token);
     }
     Ok(url.to_string())
+}
+
+// Token acquisition failures (missing tokens, failed refresh) all surface to
+// MCP clients as NotAuthenticated; keep the real cause in the server log.
+fn token_unavailable(err: anyhow::Error) -> GooglePhotosError {
+    tracing::warn!(error = %err, "could not obtain access token");
+    GooglePhotosError::NotAuthenticated
 }
 
 async fn map_response(resp: reqwest::Response) -> Result<Value, GooglePhotosError> {

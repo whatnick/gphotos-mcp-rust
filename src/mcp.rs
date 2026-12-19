@@ -9,6 +9,8 @@ use crate::{
     photos::{GooglePhotosClient, GooglePhotosError},
 };
 
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+
 #[derive(Debug, Deserialize)]
 pub struct RpcRequest {
     pub jsonrpc: String,
@@ -46,19 +48,36 @@ pub async fn mcp_entry(
         );
     }
 
+    // JSON-RPC notifications carry no id and must not get a response body;
+    // Streamable HTTP clients expect 202 Accepted.
+    if req.method.starts_with("notifications/") {
+        return (StatusCode::ACCEPTED, Json(ok_response(None, Value::Null)));
+    }
+
     let response = match req.method.as_str() {
-        "initialize" => ok_response(
-            req.id,
-            json!({
-                "serverInfo": {
-                    "name": "gphotos-mcp-rust",
-                    "version": env!("CARGO_PKG_VERSION")
-                },
-                "capabilities": {
-                    "tools": {}
-                }
-            }),
-        ),
+        "initialize" => {
+            // Echo the client's requested protocol version so the handshake
+            // succeeds with strict clients; fall back to the current spec.
+            let protocol_version = req
+                .params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+            ok_response(
+                req.id,
+                json!({
+                    "protocolVersion": protocol_version,
+                    "serverInfo": {
+                        "name": "gphotos-mcp-rust",
+                        "version": env!("CARGO_PKG_VERSION")
+                    },
+                    "capabilities": {
+                        "tools": {}
+                    }
+                }),
+            )
+        }
+        "ping" => ok_response(req.id, json!({})),
         "tools/list" => ok_response(req.id, json!({ "tools": list_tools() })),
         "tools/call" => {
             match call_tool(state.photos.clone(), state.oauth.clone(), req.params).await {
@@ -76,7 +95,7 @@ fn list_tools() -> Vec<Value> {
     vec![
         json!({"name":"auth_status","description":"Check auth status","inputSchema":{"type":"object","properties":{}}}),
         json!({"name":"start_auth","description":"Start OAuth browser flow","inputSchema":{"type":"object","properties":{}}}),
-        json!({"name":"search_photos","description":"Search photos by query","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"pageSize":{"type":"number"},"pageToken":{"type":"string"}},"required":["query"]}}),
+        json!({"name":"search_photos","description":"Search photos by content category (e.g. TRAVEL, LANDSCAPES, PEOPLE, DOCUMENTS, SCREENSHOTS) or FAVORITES. The Library API has no free-text search; for arbitrary photos use create_picker_session.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"A content category name or FAVORITES"},"pageSize":{"type":"number"},"pageToken":{"type":"string"}},"required":["query"]}}),
         json!({"name":"search_media_by_filter","description":"Search photos by structured filters","inputSchema":{"type":"object","properties":{"filter":{"type":"object"}},"required":["filter"]}}),
         json!({"name":"get_photo","description":"Get media item details","inputSchema":{"type":"object","properties":{"photoId":{"type":"string"}},"required":["photoId"]}}),
         json!({"name":"list_albums","description":"List albums","inputSchema":{"type":"object","properties":{"pageSize":{"type":"number"},"pageToken":{"type":"string"}}}}),
